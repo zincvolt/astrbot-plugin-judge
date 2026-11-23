@@ -31,3 +31,8 @@
 本插件 2026-11-23 从 AstrBot 内置星 `astrbot` 的 `group_chat_context.py` 拆出，判定核心与拆分前逐字节一致，4 个钩子的函数体照搬，仅用 `priority=-1` + access `JUDGE_BAND` 锁定原有执行顺序——行为逐行不变。拆分动机：内置星会随 AstrBot 升级被覆盖，拆成插件后判官代码不再受升级影响。
 
 文档与完整接口说明见主仓库 `docs/plugins/judge.md`。
+
+## 更新记录
+
+- **1.0.1**：读图 provider 改为只在「启用中」的 provider 里查找（`_find_enabled_provider`）。原来用 `context.get_provider_by_id()`，配置指向已停用的本地 VL 时每张图都会刷一条 `WARN: Provider xxx was not found` + 一条 ERROR；现在静默降级成 `[Image]`。
+- **1.0.0**：从内置星拆出，行为逐行不变。

@@ -784,6 +784,26 @@ class GroupChatContext:
             "ar_whitelist": ar_whitelist,
         }
 
+    def _find_enabled_provider(self, provider_id: str):
+        """按 id 找「当前启用」的 provider，找不到返回 None。
+
+        特意不用 ``context.get_provider_by_id()``：那个接口对「配置里写了 id
+        但 provider 没启用」的情况会打一条 WARN（Provider xxx was not found），
+        而读图配置项 ``image_caption_provider_id`` 常指向本地 VL，第三方模式
+        下它被停用，于是每张图都刷一条 WARN。这里静默查找，调用方按「没有
+        读图能力」降级即可。
+        """
+        if not provider_id:
+            return None
+        try:
+            for prov in self.context.get_all_providers():
+                cfg = getattr(prov, "provider_config", None) or {}
+                if str(cfg.get("id", "")) == str(provider_id):
+                    return prov
+        except Exception:  # noqa: BLE001 - 查不到就当没有，不影响判官判定
+            return None
+        return None
+
     async def get_image_caption(
         self,
         image_url: str,
@@ -793,9 +813,12 @@ class GroupChatContext:
         if not image_caption_provider_id:
             provider = await self.context.get_using_provider_async()
         else:
-            provider = self.context.get_provider_by_id(image_caption_provider_id)
+            provider = self._find_enabled_provider(image_caption_provider_id)
             if not provider:
-                raise Exception(f"没有找到 ID 为 {image_caption_provider_id} 的提供商")
+                # 读图 provider 没启用（第三方模式停掉本地 VL 就是这种）：
+                # 直接当「没有描述」，不 raise——raise 会被上层记成 ERROR，
+                # 每张图刷一条，比不读图更吵。
+                return ""
         if not isinstance(provider, Provider):
             raise Exception(f"提供商类型错误({type(provider)})，无法获取图片描述")
         response = await provider.text_chat(
@@ -1985,7 +2008,9 @@ class GroupChatContext:
                             cfg["image_caption_provider_id"],
                             cfg["image_caption_prompt"],
                         )
-                        parts.append(f" [Image: {caption}]")
+                        parts.append(
+                            f" [Image: {caption}]" if caption else " [Image]"
+                        )
                     except Exception as e:
                         logger.error(f"获取图片描述失败: {e}")
                 else:
