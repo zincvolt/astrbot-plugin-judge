@@ -1,0 +1,4 @@
+name: astrbot_plugin_judge
+desc: 判官（群聊选择性接话）：每句话先过判官决定是否开口，含话段聚合、在途硬锁、追文、双后端 judge.json/judge_api.json、额度短路。从 AstrBot 内置 astrbot 星拆出，行为不变。整套 QQ 机器人方案主仓库：github.com/zincvolt/QQNTbotBUTafter261101
+author: zincvolt
+version: 1.0.0
