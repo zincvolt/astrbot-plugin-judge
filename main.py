@@ -21,6 +21,7 @@ from sys import maxsize
 from astrbot.api import star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Image, Json, Plain
+from astrbot.api.platform import MessageType
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.core import logger
 
@@ -81,6 +82,25 @@ class Main(star.Star):
                 group_context_enabled = self.group_context_enabled(event)
             except BaseException as e:
                 logger.error(f"group chat context: {e}")
+
+        # 先过白名单（与 whitelist_check 同口径）：不在名单的群，机器人本来就
+        # 不参与，连时间线都不必记。这一层必须放在最前面——on_message 比
+        # pipeline 的白名单检查更早，不在这里挡，那些注定发不出去的消息
+        # 会一路走到判官、白烧 token。
+        if self.group_chat_context:
+            try:
+                if not self.group_chat_context.group_allowed(event):
+                    return
+            except BaseException as e:
+                logger.warning(f"group judge | 白名单判定失败，按放行处理: {e}")
+
+        # 判官时间线：不管群上下文开关开没开都要记。它读的是这条时间线，
+        # 以前只有在 group_icl_enable 打开时才有人写，等于判官一直在盲判。
+        if self.group_chat_context:
+            try:
+                await self.group_chat_context.record_timeline(event)
+            except BaseException as e:
+                logger.warning(f"group chat timeline: {e}")
 
         if group_context_enabled and self.group_chat_context and has_context_content:
             need_active = await self.group_chat_context.need_active_reply(event)
@@ -183,11 +203,20 @@ class Main(star.Star):
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
         """在请求 LLM 前让判官注入在途硬锁 / 追文提示 / 群上下文"""
-        if self.group_chat_context and self.group_context_enabled(event):
-            try:
-                await self.group_chat_context.on_req_llm(event, req)
-            except BaseException as e:
-                logger.error(f"group chat context: {e}")
+        if not self.group_chat_context:
+            return
+        # 群消息一律进：判官关闭（active_reply=false）时 @ 回复仍需要群上下文，
+        # 否则阿灰又会拿几小时前的话题答非所问。私聊只在主动回复开启时才进
+        # （这里只管在途锁/追文提示，私聊判官本来就不参与）。
+        if (
+            event.get_message_type() != MessageType.GROUP_MESSAGE
+            and not self.group_context_enabled(event)
+        ):
+            return
+        try:
+            await self.group_chat_context.on_req_llm(event, req)
+        except BaseException as e:
+            logger.error(f"group chat context: {e}")
 
     @filter.after_message_sent(priority=-1)
     async def after_message_sent(self, event: AstrMessageEvent) -> None:

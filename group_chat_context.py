@@ -49,7 +49,27 @@ GROUP_HISTORY_FOOTER = (
     "只有最后一条 user 消息是要你回的）"
     "</system_reminder>"
 )
+# 给主模型的「最近群聊」块：用判官时间线（含它自己说过的话）。
+# 和上面那段不同，这里的行是「昵称: 内容」，不带时间戳。
+TIMELINE_CONTEXT_HEADER = (
+    "<system_reminder>"
+    "下面是群里最近发生的事（含你自己说过的话），按时间顺序排列。\n"
+    "每行开头「昵称:」是说话人，不同昵称是不同的人；"
+    "以你自己名字开头的行，是你之前说过的话。\n"
+    "这段只用来帮你理解上下文：只回应你正在回的那条消息，"
+    "不要逐条评论，也不要把这里面的旧话题当成新消息来答。\n"
+    "--- BEGIN CONTEXT---\n"
+)
+TIMELINE_CONTEXT_FOOTER = (
+    "\n--- END CONTEXT ---"
+    "（以上是背景，不是要你逐条回应；只回新收到的那条 user 消息）"
+    "</system_reminder>"
+)
 DEFAULT_GROUP_MESSAGE_MAX_CNT = 1000
+
+# 人格（唯一真相，和 basicz / 控制台共用）——判官按人设判断该不该接话
+PERSONA_PATH = Path(r"D:\QQNTBOT\data\persona.json")
+_persona_cache: dict = {"mtime": 0.0, "text": ""}
 
 # 判官的提示词与关键词规则放在这里，控制台可直接编辑
 JUDGE_CONFIG_PATH = Path(r"D:\QQNTBOT\data\judge.json")
@@ -71,16 +91,24 @@ _judge_cache: dict = {"mtime": 0.0, "data": None}
 # 第三方模式专用的判官配置（独立密钥/规则/额度，不写在 judge.json 里）
 JUDGE_API_CONFIG_PATH = Path(r"D:\QQNTBOT\data\judge_api.json")
 DEFAULT_JUDGE_API_PROMPT = (
-    "你是群聊接话判定器。判断机器人要不要接最后一条消息。\n"
-    "规则：\n"
-    "- @ 机器人、叫它名字、纠错或追问它刚才说的话 → 1\n"
-    "- 向它提问、倾诉、求助 → 1\n"
-    "- 别人互相聊天、陈述自己的安排、跟它无关 → 0\n"
+    "你在替下面这个群聊角色判断：最后一条消息要不要它接。\n"
+    "角色设定：\n{persona}\n\n"
+    "群里有好几个人，可能同时在聊几个话题。先看「最近」这一串是谁在接谁的话。\n"
+    "- 冲它来的（@它、叫它名字、追问或纠正它、向它提问倾诉求助）→ 1\n"
+    "- 它上一句之后，别人接着它的话往下说，即使没叫名字 → 1\n"
+    "- 一群人聊自己的事，它只是旁听者 → 0\n"
+    "- 明显是 A 在回 B 的话、跟它无关，哪怕它刚才在场 → 0\n"
+    "- 别人之间互相 @、互相借东西/账号、约时间、交接事情，即使紧跟在它后面说 → 0\n"
     "- 骂人、复读、纯表情 → 0\n"
-    "最近聊天：\n{recent}\n\n"
-    "你刚才说：{last_bot}\n\n"
+    "- 按角色设定，这个话题它不感兴趣、接了会尴尬 → 0\n"
+    "\n"
+    "拿不准就当没听见（0），别抢别人的话；只有明确在跟它说话才回 1。\n"
+    "「最近」里以它名字开头的行，是它自己说过的话。\n"
+    "\n"
+    "最近（含它自己说的话）：\n{recent}\n\n"
+    "它刚说：{last_bot}\n\n"
     "新消息：{message}\n\n"
-    "只输出 1 或 0。"
+    "只输出 1 / 0 / ?（?=像是冲它来的但缺上下文）。"
 )
 _judge_api_cache: dict = {"mtime": 0.0, "data": None}
 
@@ -353,6 +381,33 @@ def load_history_fallback() -> tuple[int, int]:
     return min_count, count
 
 
+def load_persona_text() -> str:
+    """Read the character sheet from ``data/persona.json`` (single source of truth).
+
+    判官要知道「这是谁」才能按人设判断该不该开口——同一句话，贴合设定的角色
+    会接，不贴合的就不该接。这里只读文件，读不到返回空串，绝不用内置默认值
+    替用户做人设决定（人格文本只以 persona.json 为准）。
+
+    Returns:
+        Persona text, empty when the file is missing or unreadable.
+    """
+    global _persona_cache
+    try:
+        stat = PERSONA_PATH.stat()
+    except OSError:
+        return ""
+    if _persona_cache["mtime"] == stat.st_mtime and _persona_cache["text"]:
+        return _persona_cache["text"]
+    try:
+        raw = json.loads(PERSONA_PATH.read_text(encoding="utf-8-sig"))
+        text = str(raw.get("text") or "").strip()
+    except (json.JSONDecodeError, OSError, AttributeError) as exc:
+        logger.warning(f"group judge | 读人格失败，判官按无人设判断: {exc}")
+        return ""
+    _persona_cache = {"mtime": stat.st_mtime, "text": text}
+    return text
+
+
 def load_reply_budget() -> tuple[int, float]:
     """每群回复预算：(窗口内最大条数, 窗口秒数)。
 
@@ -473,8 +528,15 @@ def load_judge_api_config() -> dict:
         "api_key": "",
         "model": "",
         "prompt": DEFAULT_JUDGE_API_PROMPT,
-        "recent_max": 3,
-        "recent_chars": 60,
+        # 人格自动注入：判官要知道「这是谁」，才能按人设判断要不要接话。
+        # persona_max_chars=0 表示整份人格都注入（persona.json 约 900 字）。
+        "persona_inject": True,
+        "persona_max_chars": 400,
+        # 主模型上下文：判官能看懂群聊，主模型也得能；否则它会拿几小时前的
+        # 话题硬答（体感就是「在回答几百年前的事」）。
+        "context_inject": True,
+        "recent_max": 12,
+        "recent_chars": 250,
         "include_last_bot": True,
         "max_tokens": 2,
         "temperature": 0.0,
@@ -543,8 +605,12 @@ def load_judge_api_config() -> dict:
         "api_key": str(raw.get("api_key") or "").strip(),
         "model": str(raw.get("model") or "").strip(),
         "prompt": prompt,
-        "recent_max": _as_int(raw.get("recent_max"), 3, 1, 30),
-        "recent_chars": _as_int(raw.get("recent_chars"), 60, 20, 200),
+        "persona_inject": bool(raw.get("persona_inject", True)),
+        # 0 = 不截断；上限 2000 防止整份长人设把判官 prompt 撑爆
+        "persona_max_chars": _as_int(raw.get("persona_max_chars"), 400, 0, 2000),
+        "context_inject": bool(raw.get("context_inject", True)),
+        "recent_max": _as_int(raw.get("recent_max"), 12, 1, 30),
+        "recent_chars": _as_int(raw.get("recent_chars"), 250, 20, 400),
         "include_last_bot": bool(raw.get("include_last_bot", True)),
         "max_tokens": _as_int(raw.get("max_tokens"), 2, 1, 8),
         "temperature": _as_float(raw.get("temperature"), 0.0, 0.0, 1.5),
@@ -680,6 +746,38 @@ def _record_text(record) -> str:
     return re.sub(r"^\[[^\]]*\]:\s*", "", str(record)).strip()
 
 
+def _line_parts(line: str) -> tuple[str, str]:
+    """Split a stored line into (speaker, body).
+
+    Accepts both ``[昵称/时间]: 内容`` (main-model format) and ``昵称: 内容``
+    (judge timeline format) so the same buffer can serve both consumers.
+    """
+    raw = str(line or "").strip()
+    match = re.match(r"^\[([^/\]]+)/\d{2}:\d{2}:\d{2}\]:\s*(.*)$", raw, re.S)
+    if match:
+        return match.group(1).strip(), match.group(2).strip()
+    name, sep, body = raw.partition(": ")
+    if sep:
+        return name.strip(), body.strip()
+    return "", raw
+
+
+def _strip_speaker(line: str) -> str:
+    """Drop the speaker prefix, keeping only the message body."""
+    return _line_parts(line)[1]
+
+
+# 消息体前面可能挂着组件标记（@ 它、引用），比对「是不是当前这条」时要先剥掉
+_LEAD_MARK_RE = re.compile(
+    r"^(?:⚠️\s*\[DIRECTED AT YOU\]\s*|\[At: [^\]]*\]\s*|\[Quote\(.*?\)\]\s*)+"
+)
+
+
+def _strip_lead_marks(body: str) -> str:
+    """Remove leading component markers (``[At: …]`` / ``[Quote(…)]``)."""
+    return _LEAD_MARK_RE.sub("", str(body or "")).lstrip()
+
+
 def _parse_verdict(content: str) -> bool | str:
     """Parse the judge's one-token answer.
 
@@ -723,6 +821,14 @@ class GroupChatContext:
         )
         self._record_ids: dict[str, deque[str]] = defaultdict(deque)
         self._record_times: dict[str, deque[float]] = defaultdict(deque)
+        # 判官专用时间线：只用来喂判官/追文，不参与主模型注入。
+        # raw_records 是「还没喂给主模型」的队列，一喂就清空；判官如果复用它，
+        # 上下文就会在每次回复后被切断，剩下半截看起来全是在接它的话。
+        # 这里另存一份「群消息 + 它自己说的话」的连续滚动窗口（每群 60 条）。
+        # 元组是 (时间戳, 行, 是否它自己说的)。
+        self._timeline: dict[str, deque[tuple[float, str, bool]]] = defaultdict(
+            lambda: deque(maxlen=60)
+        )
         self._reply_times: dict[str, deque[float]] = defaultdict(deque)
         # 第三方判官运行时状态
         self._last_bot: dict[str, str] = {}
@@ -842,7 +948,72 @@ class GroupChatContext:
         except Exception:  # noqa: BLE001 - extra 只是提示信息，失败不影响主流程
             pass
 
+    def group_allowed(self, event: AstrMessageEvent) -> bool:
+        """这个群值不值得判官花 token：与 whitelist_check 同口径。
+
+        白名单检查（``astrbot/core/pipeline/whitelist_check/stage.py``）跑在
+        pipeline 里，而判官的 on_message 钩子更早，所以被白名单拦掉的消息
+        照样会送判官、照样烧 token（2026-11-28 实测：一天 2.7 万 tokens 全
+        记在一个不在名单、回复永远发不出去的群）。在门口先判一次，
+        不过就整段跳过。
+
+        这里**不给管理员豁免**：``wl_ignore_admin_on_group`` 让管理员能进
+        pipeline，但"这个群不归机器人管"是群级结论，管理员一个人说话不该
+        把整个群重新拉回判官的视野。
+
+        Args:
+            event: 任意群消息事件。
+
+        Returns:
+            True 表示放行（白名单关闭、名单为空、或群/会话在名单里）。
+        """
+        if event.get_message_type() != MessageType.GROUP_MESSAGE:
+            return True
+        try:
+            ps = self.context.get_config(umo=event.unified_msg_origin).get(
+                "platform_settings"
+            ) or {}
+        except Exception:  # noqa: BLE001 - 配置读不到时按放行处理
+            return True
+        if not ps.get("enable_id_white_list", False):
+            return True
+        whitelist = [
+            str(i).strip() for i in (ps.get("id_whitelist") or []) if str(i).strip()
+        ]
+        if not whitelist:
+            return True
+        group_id = str(event.get_group_id() or "").strip()
+        return event.unified_msg_origin in whitelist or (
+            bool(group_id) and group_id in whitelist
+        )
+
+    def chat_enabled(self, event: AstrMessageEvent) -> bool:
+        """这个群还允许"聊天"吗（access 的「主动冒泡」总闸）。
+
+        关掉之后这个群只剩斜线指令：@ 它、叫它名字、闲聊都不再接话。
+        以前这个开关只管判官的选择性接话，@ 走内置回复通道绕开了它，
+        等于"关了还能聊，只有管理员/@ 能用"——与开关名字不符。
+
+        Args:
+            event: 任意群消息事件。
+
+        Returns:
+            False 表示该群已关闭接话，只应响应指令。
+        """
+        if event.get_message_type() != MessageType.GROUP_MESSAGE:
+            return True
+        group_id = str(event.get_group_id() or "").strip()
+        flags = load_group_flags().get(group_id)
+        if flags is None:
+            return True
+        return bool(flags.get("auto_chat", True))
+
     async def need_active_reply(self, event: AstrMessageEvent) -> bool:
+        # 先过白名单：不归机器人管的群，一条都不判（省 token，也免得判官
+        # 的判定白做——那种消息连发都发不出去）。
+        if not self.group_allowed(event):
+            logger.debug(f"group judge | 群不在白名单，跳过 | {event.unified_msg_origin}")
+            return False
         cfg = self.cfg(event)
         if not cfg["enable_active_reply"]:
             return False
@@ -1211,21 +1382,21 @@ class GroupChatContext:
     def _earlier_context(self, umo: str, records: list, api_cfg: dict) -> str:
         """Build the extra context for a second judge pass.
 
-        ``raw_records`` only holds messages that have not been fed to the main
-        model yet; the full rolling buffer keeps older ones. Take up to 12
-        messages immediately before the current unjudged batch.
+        优先用判官时间线：``raw_records`` 只在群上下文开关打开时才有人写，
+        而且喂给主模型后就被清空，重启后也拿不到。时间线取「最近窗口之前」
+        的 12 条；时间线还不够时才退回旧的滚动缓冲。
         """
-        all_records = list(self._all_records.get(umo, ()))
-        cut = max(0, len(all_records) - len(records))
-        lines = []
-        for item in all_records[max(0, cut - 12) : cut]:
-            text = _record_text(item)
-            if not text:
-                continue
-            if len(text) > api_cfg["recent_chars"]:
-                text = text[: api_cfg["recent_chars"]] + "…"
-            lines.append(text)
-        return "\n".join(lines) or "(没有更早的消息)"
+        window = max(1, int(api_cfg.get("recent_max") or 12))
+        all_lines = self._timeline_lines(umo, api_cfg, limit=window + 12)
+        earlier = all_lines[:-window] if len(all_lines) > window else []
+        if not earlier:
+            all_records = list(self._all_records.get(umo, ()))
+            cut = max(0, len(all_records) - len(records))
+            for item in all_records[max(0, cut - 12) : cut]:
+                text = _record_text(item)
+                if text:
+                    earlier.append(text[: api_cfg["recent_chars"]])
+        return "\n".join(earlier) or "(没有更早的消息)"
 
     async def _judge_api(
         self,
@@ -1295,14 +1466,18 @@ class GroupChatContext:
             logger.warning("group judge | 没有可用的 API 密钥，走概率兜底")
             return None
 
-        recent_lines = []
-        for item in records[-api_cfg["recent_max"]:]:
-            text = _record_text(item)
-            if not text:
-                continue
-            if len(text) > api_cfg["recent_chars"]:
-                text = text[: api_cfg["recent_chars"]] + "…"
-            recent_lines.append(text)
+        # 上下文用连续时间线（含它自己说的话），不再用「还没喂给主模型」的队列——
+        # 那个队列喂完就清空，判官看到的永远只有自己回复之后的一小段。
+        recent_lines = self._timeline_lines(umo, api_cfg, exclude_tail=message)
+        if not recent_lines and records:
+            # 兜底：刚重启还没攒到时间线时，退回旧队列
+            for item in records[-api_cfg["recent_max"]:]:
+                text = _record_text(item)
+                if not text:
+                    continue
+                if len(text) > api_cfg["recent_chars"]:
+                    text = text[: api_cfg["recent_chars"]] + "…"
+                recent_lines.append(text)
         recent_text = "\n".join(recent_lines) or "(暂无更早消息)"
         last_bot = "(还没说过话)"
         if api_cfg["include_last_bot"]:
@@ -1314,6 +1489,18 @@ class GroupChatContext:
             .replace("{last_bot}", last_bot)
             .replace("{message}", message)
         )
+        # 人格（persona.json）自动注入：判官得知道「这是谁」，才能按人设判断
+        persona = ""
+        if api_cfg.get("persona_inject", True):
+            persona = load_persona_text()
+            limit_chars = int(api_cfg["persona_max_chars"])
+            if limit_chars > 0:
+                persona = persona[:limit_chars]
+        if persona and "{persona}" not in api_cfg["prompt"]:
+            # 用户自定义了提示词、没留占位符：仍然把设定塞在最前面
+            prompt = f"角色设定：\n{persona}\n\n{prompt}"
+        else:
+            prompt = prompt.replace("{persona}", persona or "(未提供人设)")
         if insult:
             # 规则只能看出「有脏话」，看不出骂的是谁；这一步交给能读上下文的判官
             said = (self._last_bot.get(umo) or "")[:30]
@@ -1463,12 +1650,19 @@ class GroupChatContext:
             text: Full completion text of this reply.
         """
         # 本地模式保持最初行为：这套状态一个都不碰
-        if not is_third_party_mode():
-            return
         text = (text or "").strip()
         if not text:
             return
         now = time.time()
+        # 它自己的话也要进判官时间线：否则判官只看到别人的话，看着像都在接它
+        names = load_judge_api_config().get("bot_names") or []
+        speaker = names[0] if names else "它"
+        stamp = datetime.datetime.now().strftime("%H:%M:%S")
+        self._timeline[umo].append(
+            (now, f"[{speaker}/{stamp}]: {text[:200]}", True)
+        )
+        if not is_third_party_mode():
+            return
         est = _estimate_send_seconds(text, upper=True)
         self._last_bot[umo] = text[:200]
         # 记发言区间（开始 ~ 预计发完），判断「骂的是不是它」要用
@@ -1588,15 +1782,20 @@ class GroupChatContext:
         return True
 
     def _burst_text(self, umo: str, message: str, api_cfg: dict) -> str:
-        """把这一口气里的几句话拼起来，用于「是不是太短」的判断。"""
+        """把这一口气里的几句话拼起来，用于「是不是太短」的判断。
+
+        用判官时间线而不是 ``raw_records``：后者只在群上下文开关打开时才有人写，
+        关着的时候这里永远只有当前这一句，拆成两三句发的短消息会被误判为「过短」。
+        它自己说的话不算进来——否则「过短」判断会被自己的长句撑开。
+        """
         cutoff = time.time() - max(1, api_cfg["burst_gap"])
-        records = list(self.raw_records.get(umo, ()))
-        times = list(self._record_times.get(umo, ()))
         parts = [message]
-        for text, when in zip(reversed(records), reversed(times)):
+        for when, line, is_bot in reversed(self._timeline.get(umo, ())):
             if when < cutoff:
                 break
-            stripped = _record_text(text)
+            if is_bot:
+                continue
+            stripped = _strip_speaker(line)
             if stripped:
                 parts.append(stripped)
             if len(parts) >= 6:
@@ -1780,8 +1979,14 @@ class GroupChatContext:
             logger.info(f"group judge | 过短不接 | {message[:20]}")
             return False
 
-        recent = list(self.raw_records.get(umo, []))[-judge_cfg["recent_max"]:]
-        context = "\n".join(str(r) for r in recent) or "(暂无更早消息)"
+        # 本地判官同样读时间线：raw_records 只在「群上下文」开关打开时才有人写，
+        # 线上那个开关是关的，读它等于每句都盲判（看不到谁在跟谁说话）。
+        recent_lines = self._timeline_lines(
+            umo,
+            {"recent_max": judge_cfg["recent_max"], "recent_chars": 200},
+            exclude_tail=message,
+        )
+        context = "\n".join(recent_lines) or "(暂无更早消息)"
         prompt = judge_cfg["prompt"].replace("{recent}", context).replace(
             "{message}", message
         )
@@ -1838,6 +2043,72 @@ class GroupChatContext:
         self._locks.pop(umo, None)
         return cnt
 
+    async def record_timeline(self, event: AstrMessageEvent) -> None:
+        """把一条群消息记进判官时间线（不调 OCR，也不进主模型注入队列）。
+
+        判官以前读的是 ``raw_records``——那是「还没喂给主模型」的队列，喂完就
+        清空，所以每次回复后判官的上下文都被切断，剩下的半截看起来全是在接
+        它的话。这里单独维护一份连续时间线，只给判官和追文用。
+
+        Args:
+            event: Incoming group message event.
+        """
+        if event.get_message_type() != MessageType.GROUP_MESSAGE:
+            return
+        if (event.message_str or "").lstrip().startswith(("/", "／")):
+            # 指令不是聊天内容，别让它污染判官视野
+            return
+        try:
+            cfg = self.cfg(event)
+            raw = await self._format_message(event, cfg, caption=False)
+        except BaseException as exc:  # noqa: BLE001 - 记不上就算了，别影响判定
+            logger.warning(f"group judge | 记时间线失败: {exc}")
+            return
+        line = raw.strip()[:240]
+        if not line:
+            return
+        self._timeline[event.unified_msg_origin].append((time.time(), line, False))
+
+    def _timeline_lines(
+        self,
+        umo: str,
+        api_cfg: dict,
+        exclude_tail: str = "",
+        limit: int | None = None,
+    ) -> list[str]:
+        """Return the most recent timeline lines, optionally without the new message.
+
+        Args:
+            umo: Unified message origin.
+            api_cfg: Third-party judge profile (line length / count limits).
+            exclude_tail: Text of the message being judged; a trailing line that
+                starts with it is dropped so it does not appear twice in the
+                prompt (once in ``{recent}``, once in ``{message}``).
+            limit: Override for how many lines to return.
+
+        Returns:
+            Oldest-to-newest list of ``昵称: 内容`` lines.
+        """
+        chars = int(api_cfg.get("recent_chars") or 250)
+        lines: list[str] = []
+        for item in self._timeline.get(umo, ()):
+            speaker, body = _line_parts(item[1])
+            line = f"{speaker}: {body}" if speaker else body
+            text = line if len(line) <= chars else line[:chars] + "…"
+            lines.append(text)
+        if exclude_tail:
+            head = exclude_tail.strip()[:30]
+            if head:
+                # 判官在 settle 之后才判，期间可能又来了消息；这条不一定在末尾，
+                # 所以在最后几条里找一次，找到就删掉，避免 prompt 里出现两份。
+                for idx in range(len(lines) - 1, max(-1, len(lines) - 4), -1):
+                    body = _strip_lead_marks(_strip_speaker(lines[idx]))
+                    if body.startswith(head):
+                        lines.pop(idx)
+                        break
+        count = int(limit if limit is not None else api_cfg.get("recent_max") or 12)
+        return lines[-max(1, count) :]
+
     async def handle_message(self, event: AstrMessageEvent) -> None:
         if event.get_message_type() != MessageType.GROUP_MESSAGE:
             return
@@ -1868,6 +2139,29 @@ class GroupChatContext:
 
     async def on_req_llm(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         umo = event.unified_msg_origin
+        # 群聊接话总闸（access 的「主动冒泡」/「/群聊 冒泡关」）：关掉的群只剩
+        # 斜线指令。@ 它走的是 AstrBot 内置回复通道，压根不经过
+        # need_active_reply，所以那个开关以前管不住 @ —— 表现为"群里明明关了
+        # 接话，管理员一喊还是聊"。要在这里拦：此时 pipeline 还没调模型，
+        # stop_event 直接放弃本次 LLM 调用，指令类消息不受影响。
+        if (
+            event.get_message_type() == MessageType.GROUP_MESSAGE
+            and not self.chat_enabled(event)
+        ):
+            text = (event.message_str or "").strip()
+            # message_str 可能带 [At:123] / [引用消息(...)] 这类平台标记，
+            # 先剥到最后一个 ']' 之后再看首字符，否则「@它 + /指令」会被误判成聊天。
+            probe = text.rsplit("]", 1)[-1].strip() if "]" in text else text
+            is_command = bool(event.get_extra("handlers_parsed_params")) or (
+                probe[:1] in ("/", "／")
+            )
+            if not is_command:
+                logger.info(
+                    f"group judge | 接话已关({event.get_group_id()})，@/聊天不接 "
+                    f"| {text[:30]}"
+                )
+                event.stop_event()
+                return
         # 判官追文一次后仍回「?」：只有 unknown_reply=ask（旧行为，默认关）才会
         # 走到这里——放行让主模型主动问「你们在说啥」。默认 silent 时判官直接
         # 判不接，这段不会执行。同一事件在工具循环里会多次进这个钩子，
@@ -1923,6 +2217,55 @@ class GroupChatContext:
                     event.set_extra("_judge_inflight_owned", True)
                     logger.info("group judge | 唤醒/点名已占在途锁")
 
+        # 主模型上下文：判官靠时间线看懂了群聊，主模型却只看得到「点名它的那几句」，
+        # 于是判官一放行，它就拿几小时前的话题硬答（体感：在回答几百年前的事）。
+        #
+        # 放在 system prompt 末尾而不是 user 消息尾部：位置上是「背景」，不是
+        # 「当前这条消息的一部分」；工具调用循环里 system 只构造一次，也不会被
+        # 每轮 assemble 重复拼进 user content。system 消息不会写进会话历史。
+        if (
+            event.get_message_type() == MessageType.GROUP_MESSAGE
+            and not event.get_extra("_judge_ctx_injected")
+            and not event.get_extra("_group_context_record_id")
+            and int(event.get_extra("_group_context_raw_idx") or -1) < 0
+            and not event.get_extra("handlers_parsed_params")
+        ):
+            ctx_cfg = load_judge_api_config()
+            if ctx_cfg.get("context_inject", True):
+                ctx_lines = self._timeline_lines(
+                    umo,
+                    ctx_cfg,
+                    exclude_tail=event.message_str or "",
+                )
+                if ctx_lines:
+                    event.set_extra("_judge_ctx_injected", True)
+                    block = _format_timeline_block(ctx_lines)
+                    req.system_prompt = ((req.system_prompt or "").rstrip() + "\n\n" + block).lstrip()
+                    logger.info(
+                        f"group judge | 已给主模型注入最近 {len(ctx_lines)} 条群聊"
+                    )
+                elif not event.get_extra("_judge_ctx_diag"):
+                    event.set_extra("_judge_ctx_diag", True)
+                    logger.info("group judge | 群聊时间线为空，本次未注入")
+            elif not event.get_extra("_judge_ctx_diag"):
+                event.set_extra("_judge_ctx_diag", True)
+                logger.info("group judge | context_inject 已关闭，本次未注入群聊")
+        elif (
+            event.get_message_type() == MessageType.GROUP_MESSAGE
+            and not event.get_extra("_judge_ctx_diag")
+        ):
+            # 工具调用循环里 _judge_ctx_injected 会是 True，这里只报一次
+            event.set_extra("_judge_ctx_diag", True)
+            reasons = []
+            if event.get_extra("_group_context_record_id"):
+                reasons.append("内置群历史注入已接管")
+            if int(event.get_extra("_group_context_raw_idx") or -1) >= 0:
+                reasons.append("内置群历史注入已接管(idx)")
+            if event.get_extra("handlers_parsed_params"):
+                reasons.append("斜线指令")
+            if reasons:
+                logger.info(f"group judge | 未注入群聊：{'/'.join(reasons)}")
+
         record_id = event.get_extra("_group_context_record_id", None)
         prompt_idx = event.get_extra("_group_context_raw_idx", -1)
         if not isinstance(record_id, str) and (
@@ -1962,35 +2305,53 @@ class GroupChatContext:
             # 只注入时间窗内的消息，太老的直接丢
             window = load_history_window()
             cutoff = time.time() - window
-            kept = [
-                rec
+            pairs = [
+                (rec, ts)
                 for rec, ts in zip(records_to_inject, times_to_inject, strict=False)
                 if ts >= cutoff
             ]
             # 窗内太空就按条数兜底：冷场后开新话题时，模型至少知道刚才在聊什么
             min_count, fallback_count = load_history_fallback()
-            if len(kept) < min_count < len(records_to_inject):
-                fallback = records_to_inject[-fallback_count:]
-                logger.info(
-                    f"group history window: {len(kept)} msg(s) in "
-                    f"{int(window/60)}min (< {min_count}), "
-                    f"fallback to last {len(fallback)}/{fallback_count}"
-                )
-                records_to_inject = fallback
-            else:
-                if len(kept) != len(records_to_inject):
-                    logger.info(
-                        f"group history window: kept {len(kept)}/"
-                        f"{len(records_to_inject)} (window {int(window/60)}min)"
+            if len(pairs) < min_count < len(records_to_inject):
+                pairs = list(
+                    zip(
+                        records_to_inject[-fallback_count:],
+                        times_to_inject[-fallback_count:],
+                        strict=False,
                     )
-                records_to_inject = kept
+                )
+                logger.info(
+                    f"group history window: {len(pairs)} msg(s) in "
+                    f"{int(window/60)}min (< {min_count}), "
+                    f"fallback to last {len(pairs)}/{fallback_count}"
+                )
+            elif len(pairs) != len(records_to_inject):
+                logger.info(
+                    f"group history window: kept {len(pairs)}/"
+                    f"{len(records_to_inject)} (window {int(window/60)}min)"
+                )
+            # 把它自己的发言按时间线插回去：否则模型看到的是「自己说完就断」的
+            # 片段，别人接着它说的话会被读成「在跟另一个人聊」或者「在答它」。
+            if pairs:
+                start_ts = pairs[0][1]
+                bot_pairs = [
+                    (ts, line)
+                    for ts, line, is_bot in self._timeline.get(umo, ())
+                    if is_bot and ts >= start_ts - 1
+                ]
+                merged = sorted([(ts, rec) for rec, ts in pairs] + bot_pairs)
+                records_to_inject = [text for _, text in merged]
+            else:
+                records_to_inject = []
 
         if records_to_inject:
             req.extra_user_content_parts.append(
                 TextPart(text=_format_group_history_block(records_to_inject))
             )
 
-    async def _format_message(self, event: AstrMessageEvent, cfg: dict) -> str:
+    async def _format_message(
+        self, event: AstrMessageEvent, cfg: dict, caption: bool = True
+    ) -> str:
         datetime_str = datetime.datetime.now().strftime("%H:%M:%S")
         parts = [f"[{event.message_obj.sender.nickname}/{datetime_str}]: "]
 
@@ -1998,7 +2359,7 @@ class GroupChatContext:
             if isinstance(comp, Plain):
                 parts.append(f" {comp.text}")
             elif isinstance(comp, Image):
-                if cfg["image_caption"]:
+                if caption and cfg["image_caption"]:
                     try:
                         url = comp.url if comp.url else comp.file
                         if not url:
@@ -2129,3 +2490,8 @@ def _trim_left(
 
 def _format_group_history_block(records: list[str]) -> str:
     return GROUP_HISTORY_HEADER + "\n".join(records) + GROUP_HISTORY_FOOTER
+
+
+def _format_timeline_block(lines: list[str]) -> str:
+    """Wrap judge-timeline lines as transient context for the main model."""
+    return TIMELINE_CONTEXT_HEADER + "\n".join(lines) + TIMELINE_CONTEXT_FOOTER
